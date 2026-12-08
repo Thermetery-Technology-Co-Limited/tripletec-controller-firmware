@@ -89,25 +89,41 @@ def firmware(cc: str) -> None:
     for kind, extension in (("binary", "bin"), ("ihex", "hex")):
         run([prefix.format("objcopy"), "-O", kind, elf, output / f"tripletec-bench.{extension}"])
     symbols = subprocess.check_output([prefix.format("nm"), "-S", str(elf)], text=True)
+    expected_sizes = {"g_telemetry": 160, "g_command_mailbox": 32, "g_adc_diagnostics": 32,
+                      "g_limit_configuration": 32, "g_commissioning": 104,
+                      "g_commission_diagnostics": 144, "g_commission_fault": 220}
     addresses = {}
     for line in symbols.splitlines():
         fields = line.split()
-        if len(fields) == 4 and fields[3] in ("g_telemetry", "g_command_mailbox", "g_adc_diagnostics", "g_limit_configuration", "g_commissioning"):
+        if len(fields) == 4 and fields[3] in expected_sizes:
+            if fields[3] in addresses:
+                raise SystemExit(f"Ambiguous RAM symbol {fields[3]}")
             addresses[fields[3]] = (int(fields[0], 16), int(fields[1], 16))
-    if set(addresses) != {"g_telemetry", "g_command_mailbox", "g_adc_diagnostics", "g_limit_configuration", "g_commissioning"}:
-        raise SystemExit("Telemetry/control mailbox missing from linked image")
+    if set(addresses) != set(expected_sizes):
+        raise SystemExit(f"RAM blocks missing from linked image: {sorted(set(expected_sizes) - set(addresses))}")
+    if any(addresses[name][1] != size for name, size in expected_sizes.items()):
+        raise SystemExit("Firmware telemetry/mailbox layout changed; update the host protocol.")
+    # The host reads these by address over SWD: they must be aligned, disjoint
+    # and inside the STM32F103RC's 48 KiB SRAM.
+    previous_end = 0x20000000
+    for name, (start, length) in sorted(addresses.items(), key=lambda item: item[1][0]):
+        if start < previous_end or start % 4 or start + length > 0x2000C000:
+            raise SystemExit(f"Overlapping, unaligned or out-of-SRAM block {name} at {start:#x}")
+        previous_end = start + length
     address, size = addresses["g_telemetry"]
     mailbox_address, mailbox_size = addresses["g_command_mailbox"]
     diagnostic_address, diagnostic_size = addresses["g_adc_diagnostics"]
     limit_address, limit_size = addresses["g_limit_configuration"]
     commissioning_address, commissioning_size = addresses["g_commissioning"]
-    if size != 160 or mailbox_size != 32 or diagnostic_size != 32 or limit_size != 32 or commissioning_size != 104:
-        raise SystemExit("Firmware telemetry/mailbox layout changed; update the host protocol.")
+    event_address, event_size = addresses["g_commission_diagnostics"]
+    fault_address, fault_size = addresses["g_commission_fault"]
     metadata = {"address": address, "size": size, "schema": 2,
                 "mailbox_address": mailbox_address, "mailbox_size": mailbox_size,
                 "adc_diagnostics_address": diagnostic_address, "adc_diagnostics_size": diagnostic_size,
                 "limit_configuration_address": limit_address, "limit_configuration_size": limit_size,
                 "commissioning_address": commissioning_address, "commissioning_size": commissioning_size,
+                "commissioning_event_address": event_address, "commissioning_event_size": event_size,
+                "commissioning_fault_address": fault_address, "commissioning_fault_size": fault_size,
                 "elf": elf.name,
                 "firmware_sha256": hashlib.sha256((output / "tripletec-bench.bin").read_bytes()).hexdigest()}
     (output / "telemetry-symbol.json").write_text(json.dumps(metadata, indent=2) + "\n")

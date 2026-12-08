@@ -24,6 +24,9 @@ class FakeOpenOCD:
         self.limit_words = [0x5445434C, 4, 1, 1000, 0, 9000, 9000, 0]
         self.commission_words = [0x5445434D, 4, 1, 1000, 0, 16, 0, 0, 0, 0,
                                  0, 0, 0, 1000, 1000, 20, 0, 0x80000000, 0, 0]
+        # Empty 0.5.3 first-event / first-fault blocks, as published at boot.
+        self.event_words = [0x54454346, 2, 1] + [0] * 33
+        self.fault_words = [0x54454347, 2, 1] + [0] * 52
         self.commands = []
         self.options = []
         self.reject = 0
@@ -45,6 +48,10 @@ class FakeOpenOCD:
                     data = struct.pack("<8I", *self.limit_words)
                 elif address == 0x20000500:
                     data = struct.pack(f"<{len(self.commission_words)}I", *self.commission_words)
+                elif address == 0x20000600:
+                    data = struct.pack("<36I", *self.event_words)
+                elif address == 0x20000700:
+                    data = struct.pack("<55I", *self.fault_words)
                 else:
                     data = struct.pack("<40I", *self.words)
                 Path(path).write_bytes(data[:int(size)])
@@ -556,6 +563,85 @@ class DeviceLinkTest(unittest.TestCase):
         with patch.object(device_link.subprocess, "run", wrong_kind):
             with self.assertRaisesRegex(RuntimeError, "echo the requested"):
                 self.link.command("commission_test", 5)
+
+    def enable_commission_evidence(self):
+        metadata = json.loads(self.metadata.read_text())
+        metadata.update(commissioning_event_address=0x20000600, commissioning_event_size=144,
+                        commissioning_fault_address=0x20000700, commissioning_fault_size=220)
+        self.metadata.write_text(json.dumps(metadata))
+
+    def test_commission_evidence_blocks_are_read_only_and_optional(self):
+        with patch.object(device_link.subprocess, "run", self.fake):
+            self.assertNotIn("commissioning_fault", self.link.read_status())
+        self.enable_commissioning(schema=3)
+        self.enable_commission_evidence()
+        self.fake.commands.clear()
+        with patch.object(device_link.subprocess, "run", self.fake):
+            result = self.link.read_status()
+        self.assertEqual(result["commissioning_event"]["phase"], "none")
+        self.assertFalse(result["commissioning_fault"]["recorded"])
+        self.assertEqual(sum(command.endswith("0x20000600 144") for command in self.fake.commands), 4)
+        self.assertEqual(sum(command.endswith("0x20000700 220") for command in self.fake.commands), 4)
+        self.assertFalse(any(command.startswith(("mww", "load_image")) for command in self.fake.commands))
+
+    def test_recorded_fault_is_decoded_with_its_command(self):
+        self.enable_commissioning(schema=3)
+        self.enable_commission_evidence()
+        self.fake.fault_words[3:10] = [3, 27, 500200, 5, 4, 0x1F, 3]
+        self.fake.fault_words[29] = 18
+        self.fake.fault_words[36:42] = [6, 0x15, 1, 4242, 8, 5]
+        self.fake.fault_words[46:51] = [0xFFFFFFFF] * 5
+        self.fake.fault_words[52:55] = [0xFFFFFFFF] * 3
+        with patch.object(device_link.subprocess, "run", self.fake):
+            fault = self.link.read_status()["commissioning_fault"]
+        self.assertEqual((fault["reason"], fault["stage_reason"], fault["fault_code"]), ("pulse", "too_early", 3))
+        self.assertEqual((fault["command_source"], fault["command_seq"]), ("swd", 4242))
+
+    def test_bad_commission_evidence_never_blocks_stop_or_commissioning(self):
+        self.enable_commissioning(schema=3)
+        self.enable_commission_evidence()
+        self.fake.words[4] = 0
+        self.fake.words[10:13] = [20000, 27100, 27500]
+        self.fake.words[33] = 7100
+        self.fake.event_words[1] = 3   # publication in progress
+        self.fake.fault_words[0] = 0   # wrong identity
+        with patch.object(device_link.subprocess, "run", self.fake):
+            result = self.link.read_status()
+            self.assertFalse(result["commissioning_event"]["valid"])
+            self.assertFalse(result["commissioning_fault"]["valid"])
+            self.assertTrue(result["commissioning"]["valid"])
+            self.assertEqual(self.link.command("stop")["armed_mask"], 0)
+            self.assertTrue(self.link.command("commission_prepare", 15000)["outputs_locked_off"])
+
+    def test_bad_commission_evidence_address_or_size_prevents_probe_access(self):
+        metadata = json.loads(self.metadata.read_text())
+        for key, address, size in (("commissioning_event", 0x40000000, 144),
+                                   ("commissioning_event", 0x20000602, 144),
+                                   ("commissioning_event", 0x20000600, 140),
+                                   ("commissioning_fault", 0x2000BF40, 220),
+                                   ("commissioning_fault", 0x20000700, 144)):
+            self.metadata.write_text(json.dumps({**metadata, f"{key}_address": address, f"{key}_size": size}))
+            with self.subTest(key=key, address=address, size=size), \
+                    patch.object(device_link.subprocess, "run", self.fake):
+                with self.assertRaises(RuntimeError):
+                    self.link.read_status()
+        self.assertEqual(self.fake.commands, [])
+
+    def test_new_first_event_or_fault_is_archived_once(self):
+        commissioning = {"state": 1, "fault_code": 0, "zero_valid": True, "trip_verified": False,
+                         "duration_ms": 1000}
+        clock = iter(range(1, 100))  # Windows time_ns() can repeat between quick writes.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(device_link.os.environ, {"LOCALAPPDATA": directory}), \
+                patch.object(device_link.time, "time_ns", lambda: next(clock)):
+            archive = Path(directory) / "TripleTECControl/tests"
+            for event_sequence in (2, 2, 4, 4):
+                self.link._record_commissioning({
+                    "commissioning": commissioning,
+                    "commissioning_event": {"valid": True, "sequence": event_sequence},
+                    "commissioning_fault": {"valid": True, "sequence": 2},
+                })
+            self.assertEqual(len(list(archive.glob("tec1-commission-*.json"))), 2)
 
     def test_prepare_restores_lock_and_verify_works_near_target(self):
         self.enable_commissioning(schema=3)

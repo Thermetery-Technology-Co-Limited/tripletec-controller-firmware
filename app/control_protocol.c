@@ -31,7 +31,8 @@ uint32_t control_protocol_checksum(const control_mailbox_t *request)
 void control_protocol_init(control_protocol_t *protocol)
 {
     if (protocol != NULL) {
-        *protocol = (control_protocol_t){0U, CONTROL_OK, 0U};
+        *protocol = (control_protocol_t){.ack_seq = 0U, .result = CONTROL_OK,
+                                         .last_valid_ms = 0U, .applying_seq = 0U};
     }
 }
 
@@ -95,8 +96,10 @@ bool control_protocol_poll(control_protocol_t *protocol,
     protocol->result = validate(&request);
     if (protocol->result == CONTROL_OK) {
         protocol->last_valid_ms = now_ms;
+        protocol->applying_seq = sequence;
         protocol->result = apply != NULL ? apply(context, request.opcode, request.arg0, now_ms) :
                                          CONTROL_INTERLOCK;
+        protocol->applying_seq = 0U;
     }
     protocol->ack_seq = sequence;
     return true;

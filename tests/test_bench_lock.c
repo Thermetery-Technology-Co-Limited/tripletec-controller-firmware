@@ -16,15 +16,30 @@ static bool expected_lock_at_force_off;
 /* The separate commissioning engine is exercised in test_commissioning.
  * Keep this application's lock-command test isolated from its ADC backend. */
 uint32_t board_millis(void) { return 1000U; }
+static bool stub_active;
+static unsigned stub_prepare_calls, stub_command_stops, stub_notes;
+static enum commission_origin noted_source;
+static uint32_t noted_seq, noted_opcode;
+static int32_t noted_arg;
 void commissioning_init(void) {}
-void commissioning_stop(uint32_t reason, uint32_t now) { (void)reason; (void)now; }
-bool commissioning_active(void) { return false; }
+void commissioning_note_command(enum commission_origin source, uint32_t seq, uint32_t opcode,
+                                int32_t arg, uint32_t now)
+{
+    (void)now;
+    ++stub_notes;
+    noted_source = source; noted_seq = seq; noted_opcode = opcode; noted_arg = arg;
+}
+void commissioning_stop(uint32_t reason, uint32_t now) { (void)reason; (void)now; stub_active = false; }
+void commissioning_command_stop(const tec_inputs_t *in, const tec_controller_t *ctrl,
+                                bool locked, uint32_t now)
+{ (void)in; (void)ctrl; (void)locked; (void)now; ++stub_command_stops; stub_active = false; }
+bool commissioning_active(void) { return stub_active; }
 bool commissioning_owns_adc(void) { return false; }
 void commissioning_snapshot(commission_telemetry_t *dest, uint32_t now)
 { memset(dest, 0, sizeof(*dest)); dest->uptime_ms = now; }
 control_result_t commissioning_prepare(const tec_inputs_t *in, const tec_controller_t *ctrl,
                                        bool locked, int32_t value, uint32_t now)
-{ (void)in; (void)ctrl; assert(locked); (void)value; (void)now; return CONTROL_INTERLOCK; }
+{ (void)in; (void)ctrl; assert(locked); (void)value; (void)now; ++stub_prepare_calls; return CONTROL_INTERLOCK; }
 control_result_t commissioning_start(const tec_inputs_t *in, const tec_controller_t *ctrl,
                                      bool locked, int32_t value, uint32_t now)
 { (void)in; (void)ctrl; (void)locked; (void)value; (void)now; return CONTROL_INTERLOCK; }
@@ -46,6 +61,12 @@ bool board_button_pressed(void)
 {
     return false;
 }
+
+/* The USB device boundary, so usb_apply() runs for real. */
+static bool stub_usb_connected = true;
+static uint32_t stub_usb_generation;
+bool usb_device_connected(void) { return stub_usb_connected; }
+uint32_t usb_device_session_generation(void) { return stub_usb_generation; }
 
 static void dirty_control_history(void)
 {
@@ -101,6 +122,70 @@ static void set_lock_and_assert(int32_t value, uint32_t now)
     assert(force_off_calls == calls_before + 1U);
     assert(bench_outputs_locked == (value != 0));
     assert_published_state(value != 0, now);
+}
+
+
+static void expect_idle_prepare_reaches_engine(void)
+{
+    stub_active = false;
+    stub_prepare_calls = 0U;
+    expected_lock_at_force_off = bench_outputs_locked;
+    assert(apply_command(NULL, CONTROL_COMMISSION_PREPARE, 15000, 1043U) == CONTROL_INTERLOCK);
+    assert(stub_prepare_calls == 1U && bench_outputs_locked);
+}
+
+static void test_command_attribution(void)
+{
+    /* Every dispatched command is noted with its transport and sequence,
+     * before it acts, so a refusal or stop can name what caused it. */
+    command_protocol.applying_seq = 41U;
+    stub_notes = 0U;
+    assert(apply_command(NULL, CONTROL_HEARTBEAT, 0, 1040U) == CONTROL_OK);
+    assert(stub_notes == 1U && noted_source == CO_SWD && noted_seq == 41U &&
+           noted_opcode == CONTROL_HEARTBEAT && noted_arg == 0);
+    command_protocol.applying_seq = 0U;
+
+    /* A PREPARE during an active run stops it and locks, but does not
+     * re-zero on top of the interrupted run's evidence. */
+    set_lock_and_assert(0, 1041U);
+    stub_active = true;
+    stub_prepare_calls = 0U;
+    const unsigned stops = stub_command_stops;
+    const unsigned forced = force_off_calls;
+    expected_lock_at_force_off = false;
+    assert(apply_command(NULL, CONTROL_COMMISSION_PREPARE, 15000, 1042U) == CONTROL_INTERLOCK);
+    assert(!stub_active && stub_command_stops == stops + 1U && force_off_calls == forced + 1U);
+    assert(stub_prepare_calls == 0U && bench_outputs_locked);
+    assert(noted_source == CO_SWD && noted_opcode == CONTROL_COMMISSION_PREPARE && noted_arg == 15000);
+    /* Idle, the same request reaches preparation (here refused by the stub). */
+    expect_idle_prepare_reaches_engine();
+
+    /* USB: commissioning stays SWD-only, whatever the session state. */
+    stub_usb_connected = true;
+    usb_session_generation = stub_usb_generation;
+    stub_notes = 0U;
+    stub_prepare_calls = 0U;
+    assert(usb_apply(NULL, CONTROL_COMMISSION_PREPARE, 15000, 7U) == CONTROL_INTERLOCK);
+    assert(usb_apply(NULL, CONTROL_COMMISSION_TEST, 0, 8U) == CONTROL_INTERLOCK);
+    assert(stub_prepare_calls == 0U && stub_notes == 0U);
+
+    /* A valid USB STOP is noted as USB with the USB request's sequence. */
+    expected_lock_at_force_off = bench_outputs_locked;
+    assert(usb_apply(NULL, CONTROL_STOP, 0, 9U) == CONTROL_OK);
+    assert(stub_notes == 1U && noted_source == CO_USB && noted_seq == 9U &&
+           noted_opcode == CONTROL_STOP);
+
+    /* A request from a stale USB session is noted as invalid and stops. */
+    const unsigned stale_stops = stub_command_stops;
+    stub_usb_generation = usb_session_generation + 1U;
+    assert(usb_apply(NULL, CONTROL_HEARTBEAT, 0, 10U) == CONTROL_INTERLOCK);
+    assert(noted_source == CO_USB_INVALID && noted_seq == 10U && noted_opcode == CONTROL_HEARTBEAT);
+    assert(stub_command_stops == stale_stops + 1U);
+    stub_usb_generation = usb_session_generation;
+    stub_usb_connected = false;
+    assert(usb_apply(NULL, CONTROL_STOP, 0, 11U) == CONTROL_INTERLOCK);
+    assert(noted_source == CO_USB_INVALID && noted_seq == 11U);
+    stub_usb_connected = true;
 }
 
 int main(void)
@@ -162,6 +247,8 @@ int main(void)
     assert(apply_command(NULL, CONTROL_COMMISSION_PREPARE, 15000, 1031U) == CONTROL_INTERLOCK);
     assert(bench_outputs_locked); /* Even a rejected preparation restores OFF. */
     assert_policy_unchanged(&config);
-    puts("runtime bench lock: stop-before-transition, telemetry, invalid-value and independent interlock tests passed");
+    test_command_attribution();
+    assert_policy_unchanged(&config);
+    puts("runtime bench lock: stop-before-transition, telemetry, invalid-value, interlock and command attribution tests passed");
     return 0;
 }

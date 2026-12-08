@@ -49,6 +49,9 @@ typedef struct {
     uint32_t ack_seq;
     control_result_t result;
     uint32_t last_valid_ms;
+    /* Sequence of the validated request being applied; zero outside apply.
+     * Lets the callback attribute effects without re-reading the mailbox. */
+    uint32_t applying_seq;
 } control_protocol_t;
 
 typedef control_result_t (*control_apply_fn)(void *context, uint32_t opcode,

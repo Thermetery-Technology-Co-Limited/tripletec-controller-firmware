@@ -20,10 +20,14 @@ import zlib
 
 try:
     from .read_status import (consistent_snapshot, consistent_adc_diagnostics,
-                              consistent_limit_configuration, consistent_commissioning)
+                              consistent_limit_configuration, consistent_commissioning,
+                              consistent_commission_event, consistent_commission_fault,
+                              COMMISSION_EVENT_SIZE, COMMISSION_FAULT_SIZE)
 except ImportError:
     from read_status import (consistent_snapshot, consistent_adc_diagnostics,
-                             consistent_limit_configuration, consistent_commissioning)
+                             consistent_limit_configuration, consistent_commissioning,
+                             consistent_commission_event, consistent_commission_fault,
+                             COMMISSION_EVENT_SIZE, COMMISSION_FAULT_SIZE)
 
 ROOT = Path(__file__).resolve().parents[1]
 MAILBOX_MAGIC = 0x54454343
@@ -31,6 +35,12 @@ PROTOCOL_VERSION = 1
 MAILBOX_SIZE = 32
 OPCODES = {"stop": 1, "mode": 2, "margin": 3, "arm": 4, "heartbeat": 5, "bench_lock": 6,
            "commission_prepare": 7, "commission_test": 8}
+# Optional 0.5.3+ blocks, keyed as in the symbol metadata and the status dict.
+# Evidence only: an invalid or absent block never gates STOP or a command.
+COMMISSION_EVIDENCE_BLOCKS = {
+    "commissioning_event": (COMMISSION_EVENT_SIZE, consistent_commission_event),
+    "commissioning_fault": (COMMISSION_FAULT_SIZE, consistent_commission_fault),
+}
 PROBE_MUTEX = threading.RLock()
 SUBPROCESS_TIMEOUT = 5.0
 ACK_TIMEOUT = 3.0
@@ -148,6 +158,11 @@ class DeviceLink:
                 if metadata.get("commissioning_size") not in (80, 104):
                     raise RuntimeError("Unsupported commissioning block size; rebuild firmware")
                 _ram_region(metadata["commissioning_address"], metadata["commissioning_size"])
+            for name, (size, _) in COMMISSION_EVIDENCE_BLOCKS.items():
+                if f"{name}_address" in metadata:
+                    if metadata.get(f"{name}_size") != size:
+                        raise RuntimeError("Unsupported commissioning diagnostic size; rebuild firmware")
+                    _ram_region(metadata[f"{name}_address"], size)
             return metadata
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeError("Firmware symbol metadata missing or invalid; build firmware first") from error
@@ -206,6 +221,13 @@ class DeviceLink:
                 commission_snapshots = [directory / f"commission{i}.bin" for i in range(4)]
                 commands.extend(f"dump_image {_tcl_path(path)} {metadata['commissioning_address']:#x} {metadata['commissioning_size']}"
                                 for path in commission_snapshots)
+            evidence_snapshots = {}
+            for name, (size, _) in COMMISSION_EVIDENCE_BLOCKS.items():
+                if f"{name}_address" in metadata:
+                    paths = [directory / f"{name}{i}.bin" for i in range(4)]
+                    evidence_snapshots[name] = paths
+                    commands.extend(f"dump_image {_tcl_path(path)} {metadata[f'{name}_address']:#x} {size}"
+                                    for path in paths)
             mailbox_path = directory / "mailbox.bin"
             if mailbox:
                 address = _ram_region(metadata.get("mailbox_address"), MAILBOX_SIZE)
@@ -242,6 +264,15 @@ class DeviceLink:
                                     status["current_limit_policy"] = policy
                                     status["current_limits_a"] = policy["current_limits_a"]
                                     status["current_limits_commissioned_mask"] = policy["current_limits_commissioned_mask"]
+                                    break
+                                except ValueError:
+                                    continue
+                        for name, paths in evidence_snapshots.items():
+                            status[name] = {"valid": False, "error": "No consistent commissioning diagnostic snapshot"}
+                            for earlier, later in zip(paths, paths[1:]):
+                                try:
+                                    status[name] = COMMISSION_EVIDENCE_BLOCKS[name][1](
+                                        earlier.read_bytes(), later.read_bytes())
                                     break
                                 except ValueError:
                                     continue
@@ -282,7 +313,8 @@ class DeviceLink:
         commissioning = status["commissioning"]
         key = (commissioning["state"], commissioning["fault_code"],
                commissioning["zero_valid"], commissioning["trip_verified"], commissioning["duration_ms"],
-               commissioning.get("kind"), commissioning.get("control_state"))
+               commissioning.get("kind"), commissioning.get("control_state"),
+               *(status.get(name, {}).get("sequence") for name in COMMISSION_EVIDENCE_BLOCKS))
         if key == self._commissioning_evidence_key:
             return
         self._commissioning_evidence_key = key

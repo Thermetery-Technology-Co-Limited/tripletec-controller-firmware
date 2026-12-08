@@ -76,13 +76,17 @@ static bool saved_valid;
 static volatile bool monitor_active;
 static volatile bool watchdog_seen;
 static volatile commission_stage_status_t state;
+static commission_stage_status_t rejected;
+static bool have_rejection;
 static uint16_t zero_adc, low_adc, high_adc;
 static bool drive_pin;
 static volatile uint32_t last_sample_ms;
-static uint32_t last_pulse_ms, last_pulse_samples;
+/* Read by the ADC interrupt only to report the pulse age at a trip. */
+static volatile uint32_t last_pulse_ms;
+static uint32_t last_pulse_samples;
 static uint32_t minimum_period_ms;
 static uint32_t pulse_on_us;
-static bool pulse_started;
+static volatile bool pulse_started;
 
 static uint32_t irq_save(void)
 {
@@ -158,6 +162,10 @@ void ADC1_2_IRQHandler(void)
         state.tripped = true;
         state.trip_adc = sample;
         state.trip_timer_us = TIM2_CNT;
+        state.adc_flags = flags;
+        const uint32_t trip_ms = board_millis();
+        state.pulse_age_ms = pulse_started ? trip_ms - last_pulse_ms : UINT32_MAX;
+        state.sample_age_ms = state.samples != 0u ? trip_ms - last_sample_ms : UINT32_MAX;
         /* Keep EOC sampling to observe return to zero without an AWD storm. */
         ADC1_CR1 &= ~BIT(6);
     }
@@ -182,9 +190,38 @@ void commission_stage_snapshot(commission_stage_status_t *status)
     }
     const uint32_t mask = irq_save();
     *status = state;
+    if (!state.tripped) {
+        status->sample_age_ms = UINT32_MAX;
+        status->pulse_age_ms = UINT32_MAX;
+    }
     status->pin_low = (GPIOA_IDR & OUTPUT_MASK) == 0u;
     status->timer_running = (TIM2_CR1 & BIT(0)) != 0u;
     irq_restore(mask);
+}
+
+/* Called with IRQs masked on a refusal path. GPIO and TIM2 can still change in
+ * hardware, so record what was observed. Only the first refusal is kept. */
+static void latch_rejection(enum commission_stage_reason reason, uint32_t now)
+{
+    state.reject_reason = reason;
+    if (have_rejection) {
+        return;
+    }
+    rejected = state;
+    rejected.pin_low = reason != CS_PIN_HIGH && (GPIOA_IDR & OUTPUT_MASK) == 0u;
+    rejected.timer_running = reason == CS_TIMER_ACTIVE || (TIM2_CR1 & BIT(0)) != 0u;
+    rejected.pulse_age_ms = pulse_started ? now - last_pulse_ms : UINT32_MAX;
+    rejected.sample_age_ms = state.samples != 0u ? now - last_sample_ms : UINT32_MAX;
+    have_rejection = true;
+}
+
+bool commission_stage_reject_snapshot(commission_stage_status_t *status)
+{
+    if (!have_rejection || status == NULL) {
+        return false;
+    }
+    *status = rejected;
+    return true;
 }
 
 void commission_stage_stop(void)
@@ -234,14 +271,25 @@ void commission_stage_stop(void)
 
 bool commission_stage_prepare(uint16_t baseline, uint16_t delta, bool drive)
 {
-    if (state.prepared || saved_valid || !clock_valid() || delta == 0u ||
-        baseline <= delta || (uint32_t)baseline + delta >= 4095u) {
+    have_rejection = false;
+    state.reject_reason = CS_OK;
+    if (state.prepared || saved_valid) {
+        state.reject_reason = CS_BUSY;
+        return false;
+    }
+    if (!clock_valid()) {
+        state.reject_reason = CS_CLOCK;
+        return false;
+    }
+    if (delta == 0u || baseline <= delta || (uint32_t)baseline + delta >= 4095u) {
+        state.reject_reason = CS_WINDOW;
         return false;
     }
     const uint32_t mask = irq_save();
     /* The self-test must be allowed to execute the real interrupt handler. */
     if (mask != 0u || (ADC1_CR2 & BIT(8)) != 0u ||
         (ADC1_CR1 & (UINT32_C(0x000f0000) | BIT(5) | BIT(6) | BIT(7))) != 0u) {
+        state.reject_reason = mask != 0u ? CS_IRQ_MASKED : CS_ADC_BUSY;
         irq_restore(mask);
         return false;
     }
@@ -254,7 +302,7 @@ bool commission_stage_prepare(uint16_t baseline, uint16_t delta, bool drive)
     RCC_APB1ENR |= BIT(0);
     RCC_APB2ENR |= BIT(0) | BIT(2) | BIT(9);
     gates_off();
-    state = (commission_stage_status_t){0};
+    state = (commission_stage_status_t){.sample_age_ms = UINT32_MAX, .pulse_age_ms = UINT32_MAX};
     watchdog_seen = false;
     zero_adc = baseline;
     low_adc = (uint16_t)(baseline - delta);
@@ -287,6 +335,7 @@ bool commission_stage_prepare(uint16_t baseline, uint16_t delta, bool drive)
     ADC1_SQR3 = 10u;
     ADC1_LTR = 0u;
     ADC1_HTR = 1u; /* Deliberately trip on the zero-current midrail reading. */
+    state.high_adc = 1u;
     monitor_active = true;
     NVIC_ICER0 = ADC_IRQ;
     NVIC_ICPR0 = ADC_IRQ;
@@ -312,11 +361,14 @@ bool commission_stage_prepare(uint16_t baseline, uint16_t delta, bool drive)
     ADC1_SR = 0u;
     NVIC_ICPR0 = ADC_IRQ;
     if (!passed) {
+        latch_rejection(CS_SELFTEST, board_millis());
         irq_restore(finish_mask);
         commission_stage_stop();
         return false;
     }
-    state = (commission_stage_status_t){.prepared = true, .selftest_passed = true};
+    state = (commission_stage_status_t){.prepared = true, .selftest_passed = true,
+        .low_adc = low_adc, .high_adc = high_adc,
+        .sample_age_ms = UINT32_MAX, .pulse_age_ms = UINT32_MAX};
     last_sample_ms = board_millis();
     ADC1_HTR = high_adc;
     ADC1_LTR = low_adc;
@@ -331,11 +383,19 @@ bool commission_stage_set_profile(uint32_t on_us, uint32_t period_ms)
     const uint32_t mask = irq_save();
     const bool whitelisted = (on_us == 1000u && (period_ms == 5u || period_ms == 20u)) ||
                              (on_us == 5000u && period_ms == 12u);
-    const bool valid = mask == 0u && whitelisted && on_us < period_ms * 1000u &&
-                       state.prepared && state.selftest_passed && !state.tripped &&
-                       !pulse_started && (GPIOA_IDR & OUTPUT_MASK) == 0u &&
-                       (TIM2_CR1 & BIT(0)) == 0u && (ADC1_SR & ADC_AWD) == 0u;
-    if (valid) {
+    enum commission_stage_reason reason = CS_OK;
+    if (mask != 0u) { reason = CS_IRQ_MASKED; }
+    else if (!whitelisted || on_us >= period_ms * 1000u) { reason = CS_PROFILE; }
+    else if (!state.prepared || !state.selftest_passed) { reason = CS_NOT_READY; }
+    else if (state.tripped) { reason = CS_TRIPPED; }
+    else if (pulse_started) { reason = CS_PULSE_STARTED; }
+    else if ((GPIOA_IDR & OUTPUT_MASK) != 0u) { reason = CS_PIN_HIGH; }
+    else if ((TIM2_CR1 & BIT(0)) != 0u) { reason = CS_TIMER_ACTIVE; }
+    else if ((ADC1_SR & ADC_AWD) != 0u) { reason = CS_WATCHDOG; }
+    const bool valid = reason == CS_OK;
+    if (!valid) {
+        latch_rejection(reason, board_millis());
+    } else {
         minimum_period_ms = period_ms;
         pulse_on_us = on_us;
         TIM2_CCER = 0u;
@@ -361,12 +421,23 @@ bool commission_stage_pulse(void)
     const uint32_t now = board_millis();
     const uint32_t sample = state.last_adc;
     const uint32_t distance = sample > zero_adc ? sample - zero_adc : zero_adc - sample;
-    if (mask != 0u || !state.prepared || state.tripped || !state.selftest_passed ||
-        !clock_valid() || state.samples < 3u || state.samples == last_pulse_samples ||
-        (uint32_t)(now - last_sample_ms) > 2u || distance > 49u ||
-        (ADC1_SR & ADC_AWD) != 0u || (TIM2_CR1 & BIT(0)) != 0u ||
-        (GPIOA_IDR & OUTPUT_MASK) != 0u ||
-        (pulse_started && (uint32_t)(now - last_pulse_ms) < minimum_period_ms)) {
+    enum commission_stage_reason reason = CS_OK;
+    if (mask != 0u) { reason = CS_IRQ_MASKED; }
+    else if (!state.prepared || !state.selftest_passed) { reason = CS_NOT_READY; }
+    else if (state.tripped) { reason = CS_TRIPPED; }
+    else if (!clock_valid()) { reason = CS_CLOCK; }
+    else if (state.samples < 3u) { reason = CS_FEW_SAMPLES; }
+    else if (state.samples == last_pulse_samples) { reason = CS_NO_NEW_SAMPLE; }
+    else if ((uint32_t)(now - last_sample_ms) > 2u) { reason = CS_STALE_SAMPLE; }
+    else if (distance > 49u) { reason = CS_OFF_CURRENT; }
+    else if ((ADC1_SR & ADC_AWD) != 0u) { reason = CS_WATCHDOG; }
+    else if ((TIM2_CR1 & BIT(0)) != 0u) { reason = CS_TIMER_ACTIVE; }
+    else if ((GPIOA_IDR & OUTPUT_MASK) != 0u) { reason = CS_PIN_HIGH; }
+    else if (pulse_started && (uint32_t)(now - last_pulse_ms) < minimum_period_ms) {
+        reason = CS_TOO_EARLY;
+    }
+    if (reason != CS_OK) {
+        latch_rejection(reason, now);
         irq_restore(mask);
         return false;
     }
@@ -382,6 +453,7 @@ bool commission_stage_pulse(void)
     TIM2_CCER = BIT(4); /* Only CH2; CH3/CH4 remain disabled. */
     if ((ADC1_SR & ADC_AWD) != 0u) {
         gates_off();
+        latch_rejection(CS_WATCHDOG, now);
         irq_restore(mask);
         return false;
     }

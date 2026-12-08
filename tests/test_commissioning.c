@@ -25,6 +25,13 @@ static uint16_t prepared_baseline, prepared_delta;
 static uint32_t prepared_period, prepared_on_us;
 static bool prepared_drive;
 static uint32_t pulse_times[32768];
+/* Stage model: the real driver timestamps each pulse with its own
+ * board_millis() read and refuses a pulse inside its minimum period. */
+static uint32_t pulse_skew_ms, stage_last_pulse;
+static bool stage_pulsed;
+static unsigned stage_too_early;
+static commission_stage_status_t latched_rejection;
+static bool have_latched_rejection;
 
 bool board_adc_read_diagnostics(board_adc_diagnostics_t *sample, uint32_t timeout_ms)
 {
@@ -54,10 +61,30 @@ bool commission_stage_prepare(uint16_t baseline, uint16_t delta, bool drive)
     prepared_drive = drive;
     prepared_period = 20U;
     prepared_on_us = 1000U;
+    stage_pulsed = false;
+    have_latched_rejection = false;
     stage = (commission_stage_status_t){.prepared = prepare_ok,
         .selftest_passed = selftest_ok, .pin_low = pin_ok,
-        .samples = 32U, .last_adc = baseline, .peak_adc = baseline};
+        .samples = 32U, .last_adc = baseline, .peak_adc = baseline,
+        .reject_reason = prepare_ok ? CS_OK : CS_WINDOW,
+        .sample_age_ms = UINT32_MAX, .pulse_age_ms = UINT32_MAX};
     return prepare_ok;
+}
+
+bool commission_stage_reject_snapshot(commission_stage_status_t *dest)
+{
+    if (!have_latched_rejection) { return false; }
+    *dest = latched_rejection;
+    return true;
+}
+
+static void latch_stage_rejection(uint32_t reason)
+{
+    stage.reject_reason = reason;
+    if (!have_latched_rejection) {
+        latched_rejection = stage;
+        have_latched_rejection = true;
+    }
 }
 
 bool commission_stage_set_profile(uint32_t on_us, uint32_t period_ms)
@@ -78,8 +105,22 @@ bool commission_stage_set_period(uint32_t period_ms)
 bool commission_stage_pulse(void)
 {
     assert(pulse_calls < sizeof(pulse_times) / sizeof(pulse_times[0]));
+    /* Model a millisecond boundary passing between the engine's `now` and
+     * the stage's own timestamp, on every other pulse. */
+    if (pulse_skew_ms != 0U && (pulse_calls & 1U) == 0U) { now_ms += pulse_skew_ms; }
+    if (stage_pulsed && now_ms - stage_last_pulse < prepared_period) {
+        ++stage_too_early;
+        latch_stage_rejection(CS_TOO_EARLY);
+        return false;
+    }
     pulse_times[pulse_calls++] = now_ms;
-    return pulse_ok;
+    if (!pulse_ok) {
+        latch_stage_rejection(CS_STALE_SAMPLE);
+        return false;
+    }
+    stage_pulsed = true;
+    stage_last_pulse = now_ms;
+    return true;
 }
 
 void commission_stage_stop(void)
@@ -131,6 +172,9 @@ static void reset(void)
     vref = 1489U;
     alternate = split_samples = false;
     prepare_ok = selftest_ok = pin_ok = pulse_ok = true;
+    pulse_skew_ms = stage_last_pulse = 0U;
+    stage_pulsed = have_latched_rejection = false;
+    stage_too_early = 0U;
     commissioning_init();
     assert(snapshot().state == TEST_IDLE);
 }
@@ -691,6 +735,257 @@ static void test_verification_near_selected_target(void)
     assert(commissioning_active() && pulse_calls == before);
 }
 
+/* ---- 0.5.3 diagnostics and robustness ---------------------------------- */
+
+static void assert_blocks_published(void)
+{
+    assert(g_commission_diagnostics.magic == 0x54454346U && g_commission_diagnostics.schema == 1U);
+    assert(g_commission_fault.event.magic == 0x54454347U && g_commission_fault.event.schema == 1U);
+    assert((g_commission_diagnostics.seq & 1U) == 0U && g_commission_diagnostics.seq != 0U);
+    assert((g_commission_fault.event.seq & 1U) == 0U && g_commission_fault.event.seq != 0U);
+}
+
+static void assert_no_event(void)
+{
+    assert_blocks_published();
+    assert(g_commission_diagnostics.phase == CD_NONE);
+}
+
+static void assert_no_fault(void)
+{
+    assert_blocks_published();
+    assert(g_commission_fault.event.phase == CD_NONE);
+}
+
+static void expect_start_refused(int kind, uint32_t reason)
+{
+    const commission_telemetry_t before = snapshot();
+    const unsigned stage_prepares = prepare_calls;
+    assert_no_event();
+    assert(commissioning_start(&inputs, &controller, true, kind, now_ms) == CONTROL_INTERLOCK);
+    const commission_telemetry_t after = snapshot();
+    assert(after.state == before.state && after.flags == before.flags);
+    assert(after.fault_code == before.fault_code && prepare_calls == stage_prepares);
+    assert(g_commission_diagnostics.phase == CD_START && g_commission_diagnostics.reason == reason);
+    assert(g_commission_diagnostics.kind == (uint32_t)kind && g_commission_diagnostics.fault_code == 0U);
+    assert_blocks_published();
+}
+
+static void test_refusal_reasons_change_nothing(void)
+{
+    reset();
+    assert_no_event(); assert_no_fault();
+    assert(commissioning_prepare(&inputs, &controller, false, 15000, now_ms) == CONTROL_INTERLOCK);
+    assert(snapshot().state == TEST_IDLE && read_calls == 0U);
+    assert(g_commission_diagnostics.phase == CD_PREPARE && g_commission_diagnostics.reason == CD_UNLOCKED);
+    assert(g_commission_diagnostics.kind == UINT32_MAX && g_commission_diagnostics.bench_locked == 0U);
+    assert_no_fault(); /* A refusal is not a fault. */
+    controller.mode = TEC_MODE_UNREGULATED;
+    assert(commissioning_prepare(&inputs, &controller, true, 15000, now_ms) == CONTROL_INTERLOCK);
+    assert(g_commission_diagnostics.reason == CD_UNLOCKED); /* First event is kept. */
+    controller.mode = TEC_MODE_REGULATED;
+
+    reset(); expect_start_refused(0, CD_ZERO_INVALID);
+    reset(); prepare(); expect_start_refused(2, CD_TRIP_UNVERIFIED);
+    reset(); prepare(); expect_start_refused(5, CD_TRIP_UNVERIFIED);
+    reset(); prepare(); controller.mode = TEC_MODE_UNREGULATED; expect_start_refused(0, CD_MODE);
+    reset(); prepare(); controller.config.dewpoint_margin_c = 2.99f; expect_start_refused(0, CD_MARGIN);
+    reset(); prepare(); controller.configuration_valid = false; expect_start_refused(0, CD_CONFIG_INVALID);
+    reset(); prepare(); controller.channel[2].duty = 0.1f; expect_start_refused(0, CD_CHANNEL_ACTIVE);
+    reset(); prepare(); inputs.ambient_valid = false; expect_start_refused(0, CD_AMBIENT_INVALID);
+    reset(); prepare(); inputs.plate[0].valid = false; expect_start_refused(0, CD_PLATE_INVALID);
+    reset(); prepare(); inputs.rh_percent = NAN; expect_start_refused(0, CD_DEW_INVALID);
+    reset(); prepare(); now_ms += 2001U; inputs.plate[0].timestamp_ms = now_ms;
+    expect_start_refused(0, CD_AMBIENT_STALE);
+    reset(); prepare(); now_ms += 401U; inputs.ambient_timestamp_ms = now_ms;
+    expect_start_refused(0, CD_PLATE_STALE);
+    reset(); prepare(); inputs.plate[0].temperature_c = 45.01f; expect_start_refused(0, CD_PLATE_RANGE);
+    reset(); prepare(); inputs.plate[0].temperature_c = 19.99f; expect_start_refused(0, CD_PLATE_RANGE);
+    reset(); select_target(25.0f); prepare();
+    inputs.plate[0].temperature_c = 25.9f; /* Fixed-power tests need target + 1 C. */
+    expect_start_refused(0, CD_FLOOR);
+    reset(); select_target(45.5f); inputs.plate[0].temperature_c = 44.0f; prepare();
+    expect_start_refused(6, CD_TARGET_RANGE);
+    reset(); prepare(); refresh(300101U); expect_start_refused(0, CD_ZERO_EXPIRED);
+    reset(); prepare(); start(0);
+    assert(commissioning_start(&inputs, &controller, true, 0, now_ms) == CONTROL_INTERLOCK);
+    assert(g_commission_diagnostics.reason == CD_ACTIVE && commissioning_active());
+    reset(); prepare(); start(0); stage.tripped = true; tick(102U);
+    assert(snapshot().state == TEST_FAULT);
+    prepare_ok = true;
+    assert(commissioning_start(&inputs, &controller, true, 0, now_ms) == CONTROL_INTERLOCK);
+    assert(g_commission_fault.event.reason == CD_CURRENT_TRIP); /* Refusal keeps the fault. */
+}
+
+static void test_prepare_fault_records(void)
+{
+    reset(); adc_a = 2099U;
+    commissioning_note_command(CO_SWD, 7U, CONTROL_COMMISSION_PREPARE, 15000, now_ms);
+    assert_prepare_fault(2U);
+    assert(g_commission_fault.event.phase == CD_PREPARE && g_commission_fault.event.reason == CD_ZERO_RANGE);
+    assert(g_commission_fault.event.fault_code == 2U && g_commission_fault.state_after == TEST_FAULT);
+    assert(g_commission_fault.adc_index == 0U && g_commission_fault.adc_read_ok == 1U);
+    assert(g_commission_fault.adc_code == 2099U && g_commission_fault.adc_supply_mv == 3300U);
+    assert(g_commission_fault.adc_valid_count == 0U && g_commission_fault.adc_min == UINT32_MAX);
+    assert(g_commission_fault.command_source == CO_SWD && g_commission_fault.command_seq == 7U);
+    assert(g_commission_fault.command_opcode == CONTROL_COMMISSION_PREPARE);
+    assert(g_commission_fault.command_arg == 15000 && g_commission_fault.command_entry_state == TEST_IDLE);
+    assert(g_commission_diagnostics.reason == CD_ZERO_RANGE);
+
+    reset(); failed_read = 64U; assert_prepare_fault(2U);
+    assert(g_commission_fault.event.reason == CD_ADC_READ && g_commission_fault.adc_index == 64U);
+    assert(g_commission_fault.adc_read_ok == 0U && g_commission_fault.adc_code == UINT32_MAX);
+    assert(g_commission_fault.adc_valid_count == 64U && g_commission_fault.adc_min == 2040U);
+    assert(g_commission_fault.adc_max == 2040U && g_commission_fault.adc_variance_numerator == 0U);
+
+    reset(); adc_a = 2034U; adc_b = 2046U; alternate = true; assert_prepare_fault(2U);
+    assert(g_commission_fault.event.reason == CD_ZERO_NOISE && g_commission_fault.adc_valid_count == 128U);
+    assert(g_commission_fault.adc_min == 2034U && g_commission_fault.adc_max == 2046U);
+    assert(g_commission_fault.adc_variance_numerator == 128U * 128U * 36U); /* SD 6 counts. */
+
+    reset(); prepare_ok = false; assert_prepare_fault(3U);
+    assert(g_commission_fault.event.reason == CD_STAGE_PREPARE);
+    assert(g_commission_fault.event.stage_reason == CS_WINDOW);
+    reset(); selftest_ok = false; assert_prepare_fault(3U);
+    assert(g_commission_fault.event.reason == CD_SELFTEST && stage.prepared == false);
+}
+
+static void test_first_fault_latch_and_clearing(void)
+{
+    reset(); prepare();
+    commissioning_note_command(CO_SWD, 9U, CONTROL_COMMISSION_TEST, 0, now_ms);
+    start(0);
+    tick(102U);
+    commissioning_note_command(CO_SWD, 10U, CONTROL_HEARTBEAT, 0, now_ms);
+    refresh(1700U);
+    commissioning_tick(&inputs, &controller, true, now_ms, 102U);
+    assert(snapshot().state == TEST_FAULT && snapshot().fault_code == 7U);
+    /* The run's origin is its TEST command, not the latest heartbeat. */
+    assert(g_commission_fault.event.phase == CD_RUNNING && g_commission_fault.event.reason == CD_LEASE);
+    assert(g_commission_fault.event.state == TEST_RUNNING && g_commission_fault.event.kind == 0U);
+    assert(g_commission_fault.command_seq == 9U && g_commission_fault.command_opcode == CONTROL_COMMISSION_TEST);
+    assert(g_commission_fault.event.pulses == 1U && g_commission_fault.fault_at_ms == 1700U);
+    assert(g_commission_diagnostics.phase == CD_RUNNING); /* Also the first event. */
+    const uint32_t first_seq = g_commission_fault.event.seq;
+
+    /* Later refusals and a STOP of an idle session keep the first fault. */
+    assert(commissioning_prepare(&inputs, &controller, false, 15000, now_ms) == CONTROL_INTERLOCK);
+    commissioning_command_stop(&inputs, &controller, true, now_ms);
+    assert(g_commission_fault.event.seq == first_seq && g_commission_fault.event.reason == CD_LEASE);
+
+    /* A guard-accepted retry clears the old fault first, so its own failure
+     * is the one recorded. */
+    adc_a = 2099U;
+    assert(commissioning_prepare(&inputs, &controller, true, 15000, now_ms) == CONTROL_INTERLOCK);
+    assert(g_commission_fault.event.reason == CD_ZERO_RANGE);
+    assert(g_commission_diagnostics.reason == CD_LEASE); /* Event block is not cleared. */
+
+    /* A successful preparation starts a fresh capture of both blocks. */
+    adc_a = 2040U;
+    prepare_calls = 0U; read_calls = 0U;
+    assert(commissioning_prepare(&inputs, &controller, true, 15000, now_ms) == CONTROL_OK);
+    assert_no_event(); assert_no_fault();
+}
+
+static void test_runtime_fault_reasons(void)
+{
+    verify_trip();
+    commissioning_note_command(CO_SWD, 21U, CONTROL_COMMISSION_TEST, 2, now_ms);
+    start(2);
+    tick(112U);
+    stage.tripped = true;
+    stage.trip_adc = prepared_baseline + 491U;
+    stage.trip_timer_us = 300U;
+    stage.adc_flags = 3U;
+    tick(113U);
+    assert(snapshot().fault_code == 4U);
+    assert(g_commission_fault.event.reason == CD_CURRENT_TRIP && g_commission_fault.event.trip_adc == 2531U);
+    assert(g_commission_fault.event.trip_timer_us == 300U && g_commission_fault.event.adc_flags == 3U);
+    assert((g_commission_fault.event.stage_flags & 2U) != 0U && g_commission_fault.command_arg == 2);
+    assert((snapshot().flags & TEST_VERIFIED) == 0U); /* Unchanged policy. */
+
+    reset(); prepare(); start(0); pulse_ok = false; tick(102U);
+    assert(snapshot().fault_code == 3U);
+    assert(g_commission_fault.event.reason == CD_PULSE);
+    assert(g_commission_fault.event.stage_reason == CS_STALE_SAMPLE);
+
+    reset(); prepare(); start(0); stage.selftest_passed = false; tick(102U);
+    assert(g_commission_fault.event.reason == CD_STAGE_LOST && snapshot().fault_code == 3U);
+
+    reset(); prepare(); start(0); inputs.plate[0].temperature_c = 45.5f; tick(102U);
+    assert(g_commission_fault.event.reason == CD_PLATE_RANGE && snapshot().fault_code == 5U);
+    reset(); prepare(); start(0); now_ms = 501U; inputs.ambient_timestamp_ms = now_ms;
+    commissioning_tick(&inputs, &controller, true, now_ms, now_ms);
+    assert(g_commission_fault.event.reason == CD_PLATE_STALE && snapshot().fault_code == 6U);
+
+    reset(); prepare(); start(1); tick(102U); make_good_trip(); stage.trip_timer_us = 0U; tick(110U);
+    assert(g_commission_fault.event.reason == CD_VERIFY_FAILED && snapshot().fault_code == 3U);
+}
+
+static void test_external_stop_records_origin(void)
+{
+    verify_trip(); start(5);
+    commissioning_note_command(CO_USB, 77U, CONTROL_STOP, 0, now_ms);
+    commissioning_command_stop(&inputs, &controller, true, now_ms);
+    assert(snapshot().state == TEST_FAULT && snapshot().fault_code == 8U);
+    assert((snapshot().flags & TEST_VERIFIED) != 0U); /* STOP keeps the shutdown proof. */
+    assert(g_commission_fault.event.phase == CD_STOP && g_commission_fault.event.reason == CD_EXTERNAL_STOP);
+    assert(g_commission_fault.command_source == CO_USB && g_commission_fault.command_seq == 77U);
+    assert(g_commission_fault.event.state == TEST_RUNNING && g_commission_fault.event.kind == 5U);
+    assert(g_commission_fault.event.plate_mc == 28000 && g_commission_fault.event.bench_locked == 1U);
+    assert_no_event(); /* A STOP is a fault record, never the first refusal. */
+
+    verify_trip(); start(2);
+    commissioning_note_command(CO_SWD, 3U, CONTROL_COMMISSION_PREPARE, 15000, now_ms);
+    commissioning_command_stop(&inputs, &controller, true, now_ms);
+    assert(g_commission_fault.event.phase == CD_PREPARE && g_commission_fault.event.reason == CD_ACTIVE);
+
+    reset(); prepare();
+    commissioning_note_command(CO_CONTROL_LEASE, 0U, 0U, 0, now_ms);
+    commissioning_command_stop(&inputs, &controller, true, now_ms);
+    assert_no_fault(); /* Stopping an idle session is not a fault. */
+    assert(snapshot().state == TEST_PREPARED);
+}
+
+static void test_zero_expiry_survives_millisecond_wrap(void)
+{
+    reset(); prepare(); /* zero_at = 100 ms */
+    tick(300101U);      /* Idle loop observes the expiry once. */
+    assert((snapshot().flags & TEST_ZERO) == 0U);
+    /* ~49.7 days later the uint32 clock wraps; now - zero_at looks small. */
+    refresh(150U);
+    assert((snapshot().flags & TEST_ZERO) == 0U);
+    expect_start_refused(0, CD_ZERO_EXPIRED);
+    read_calls = 0U;
+    prepare(); /* A new preparation is the only way back. */
+    start(0);
+}
+
+static void test_stage_timestamp_skew_never_refuses(void)
+{
+    /* Fixed 20 ms profile, ticking every millisecond. */
+    reset(); prepare(); start(0); pulse_skew_ms = 1U;
+    for (uint32_t at = 102U; at <= 1100U && commissioning_active(); ++at) {
+        if (at >= now_ms) { tick(at); }
+    }
+    assert(stage_too_early == 0U && snapshot().state == TEST_COMPLETE && snapshot().fault_code == 0U);
+    assert(pulse_calls >= 45U && pulse_calls <= 50U);
+    for (unsigned i = 1U; i < pulse_calls; ++i) { assert(pulse_times[i] - pulse_times[i - 1U] >= 20U); }
+
+    /* Regulated hold at full demand: every 12 ms opportunity pulses. */
+    verify_trip(); select_target(27.0f); inputs.plate[0].temperature_c = 31.0f;
+    start(5); pulse_skew_ms = 1U;
+    const uint32_t started = now_ms;
+    const unsigned before = pulse_calls;
+    for (uint32_t at = started + 1U; at < started + 20000U && commissioning_active(); ++at) {
+        if (at >= now_ms) { tick(at); }
+    }
+    assert(stage_too_early == 0U && commissioning_active());
+    assert(snapshot().control_duty_milli == 417U && pulse_calls - before > 1000U);
+    for (unsigned i = before + 1U; i < pulse_calls; ++i) { assert(pulse_times[i] - pulse_times[i - 1U] >= 12U); }
+    commissioning_stop(0U, now_ms);
+}
+
 int main(void)
 {
     test_zero_sampling_and_policy();
@@ -709,6 +1004,13 @@ int main(void)
     test_hold27_five_minute_timeout();
     test_hold27_dew_and_liveness_guards();
     test_verification_near_selected_target();
+    test_refusal_reasons_change_nothing();
+    test_prepare_fault_records();
+    test_first_fault_latch_and_clearing();
+    test_runtime_fault_reasons();
+    test_external_stop_records_origin();
+    test_zero_expiry_survives_millisecond_wrap();
+    test_stage_timestamp_skew_never_refuses();
     puts("commissioning engine tests passed");
     return 0;
 }

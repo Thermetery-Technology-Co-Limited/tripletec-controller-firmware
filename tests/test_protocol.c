@@ -20,6 +20,22 @@ static control_result_t apply(void *context, uint32_t opcode, int32_t value, uin
     return opcode == CONTROL_ARM ? CONTROL_BENCH_LOCKED : CONTROL_OK;
 }
 
+/* The callback sees the sequence it is applying, from the validated copy. */
+typedef struct {
+    control_protocol_t *protocol;
+    volatile control_mailbox_t *mailbox;
+    uint32_t seen_seq;
+} seq_probe_t;
+
+static control_result_t apply_probe(void *context, uint32_t opcode, int32_t value, uint32_t now)
+{
+    seq_probe_t *probe = context;
+    (void)opcode; (void)value; (void)now;
+    probe->seen_seq = probe->protocol->applying_seq;
+    probe->mailbox->request_seq = 0U; /* A host rewriting the mailbox mid-apply. */
+    return CONTROL_OK;
+}
+
 static control_mailbox_t packet(uint32_t sequence, uint32_t opcode, int32_t value)
 {
     control_mailbox_t request = {CONTROL_MAILBOX_MAGIC, CONTROL_PROTOCOL_VERSION,
@@ -69,10 +85,27 @@ static void test_commissioning_values(void)
     }
 }
 
+static void test_applying_sequence(void)
+{
+    control_protocol_t protocol;
+    control_mailbox_t request = packet(77U, CONTROL_STOP, 0);
+    seq_probe_t probe = {&protocol, &request, 0U};
+    control_protocol_init(&protocol);
+    assert(protocol.applying_seq == 0U);
+    assert(control_protocol_poll(&protocol, &request, apply_probe, &probe, 100U));
+    assert(probe.seen_seq == 77U && protocol.applying_seq == 0U && protocol.ack_seq == 77U);
+    /* A rejected request never reaches apply, and leaves no sequence behind. */
+    request = packet(78U, CONTROL_STOP, 1);
+    probe.seen_seq = 0U;
+    assert(control_protocol_poll(&protocol, &request, apply_probe, &probe, 110U));
+    assert(protocol.result == CONTROL_BAD_VALUE && probe.seen_seq == 0U && protocol.applying_seq == 0U);
+}
+
 int main(void)
 {
     test_bench_lock_values_and_replay();
     test_commissioning_values();
+    test_applying_sequence();
     control_protocol_t protocol;
     fake_application_t app = {0};
     control_mailbox_t request = packet(1U, CONTROL_SET_MODE, 1);

@@ -185,14 +185,18 @@ static void disarm_all(void)
     for (size_t i = 0U; i < TEC_CHANNEL_COUNT; ++i) {
         (void)tec_controller_set_armed(&controller, i, false);
     }
-    commissioning_stop(8U, board_millis());
+    commissioning_command_stop(&inputs, &controller, bench_outputs_locked, board_millis());
     board_outputs_force_off();
 }
 
+/* context is NULL for the SWD mailbox, or points at the USB request sequence. */
 static control_result_t apply_command(void *context, uint32_t opcode,
                                        int32_t value, uint32_t now_ms)
 {
-    (void)context;
+    /* SWD uses the sequence poll() already validated, never a second read of
+     * a mailbox another host may have overwritten since. */
+    const uint32_t seq = context != NULL ? *(const uint32_t *)context : command_protocol.applying_seq;
+    commissioning_note_command(context != NULL ? CO_USB : CO_SWD, seq, opcode, value, now_ms);
     switch (opcode) {
     case CONTROL_STOP:
         disarm_all();
@@ -200,8 +204,14 @@ static control_result_t apply_command(void *context, uint32_t opcode,
     case CONTROL_HEARTBEAT:
         return CONTROL_OK;
     case CONTROL_COMMISSION_PREPARE: {
+        const bool was_active = commissioning_active();
         disarm_all();
         bench_outputs_locked = true; /* Preparation establishes its required OFF state. */
+        /* A PREPARE during a run still stops it, but does not re-zero on top
+         * of the interrupted run and erase its evidence. Send PREPARE again. */
+        if (was_active) {
+            return CONTROL_INTERLOCK;
+        }
         const control_result_t result = commissioning_prepare(&inputs, &controller,
                                                                bench_outputs_locked, value, now_ms);
         if (result == CONTROL_OK) {
@@ -260,9 +270,11 @@ static control_result_t usb_apply(void *context, uint8_t opcode,
                                   int32_t value, uint32_t sequence)
 {
     (void)context;
-    (void)sequence; /* USB response sequence is independent of the SWD mailbox. */
+    /* The USB response sequence is independent of the SWD mailbox; it is only
+     * recorded as the origin of a commissioning stop. */
     if (!usb_device_connected() ||
         usb_device_session_generation() != usb_session_generation) {
+        commissioning_note_command(CO_USB_INVALID, sequence, opcode, value, board_millis());
         disarm_all();
         return CONTROL_INTERLOCK;
     }
@@ -271,7 +283,7 @@ static control_result_t usb_apply(void *context, uint8_t opcode,
     }
     const uint32_t now = board_millis();
     command_protocol.last_valid_ms = now; /* Only validated non-STATUS requests call this. */
-    const control_result_t result = apply_command(NULL, opcode, value, now);
+    const control_result_t result = apply_command(&sequence, opcode, value, now);
     tec_controller_step(&controller, &inputs, now, &outputs);
     return result;
 }
@@ -317,6 +329,7 @@ static void usb_service(void)
     const bool connected = usb_device_connected();
     if (generation != usb_session_generation || (usb_was_connected && !connected)) {
         usb_session_generation = generation;
+        commissioning_note_command(CO_USB_SESSION, 0U, 0U, 0, board_millis());
         disarm_all();
         bench_outputs_locked = true;
         usb_input_used = 0U;
@@ -408,7 +421,7 @@ int main(void)
     usb_protocol_init(&usb_protocol, usb_apply, usb_snapshot, usb_enqueue, NULL);
     usb_enabled = usb_device_init();
     usb_session_generation = usb_device_session_generation();
-    board_uart_write("TripleTECDriver v0.5.2: retain verified TEC1 trips across zero refresh; bench lock ON.\r\n");
+    board_uart_write("TripleTECDriver v0.5.3: commissioning first-event/first-fault diagnostics; bench lock ON.\r\n");
 
     for (;;) {
         uint32_t now = board_millis();
@@ -510,6 +523,7 @@ int main(void)
             any_armed |= controller.channel[i].armed;
         }
         if (control_protocol_lease_expired(&command_protocol, any_armed, now, 2000U)) {
+            commissioning_note_command(CO_CONTROL_LEASE, 0U, 0U, 0, now);
             disarm_all();
             tec_controller_step(&controller, &inputs, now, &outputs);
             publish(now);

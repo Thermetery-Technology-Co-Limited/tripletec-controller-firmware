@@ -173,6 +173,110 @@ def consistent_commissioning(first: bytes, second: bytes) -> dict:
     }
 
 
+
+# First refused/failed event and first fault since the last successful
+# PREPARE (firmware 0.5.3+). Evidence only: these never gate a command.
+COMMISSION_EVENT_SIZE = 144
+COMMISSION_FAULT_SIZE = 220
+COMMISSION_PHASES = ("none", "prepare", "start", "running", "stop")
+COMMISSION_ORIGINS = ("none", "swd", "usb", "usb_session", "usb_invalid", "control_lease")
+COMMISSION_REASONS = (
+    "ok", "active", "latched_fault", "zero_invalid", "zero_expired", "trip_unverified",
+    "null_input", "unlocked", "config_invalid", "mode", "margin", "channel_active",
+    "ambient_invalid", "plate_invalid", "dew_invalid", "ambient_stale", "plate_stale",
+    "plate_range", "floor", "target_range", "adc_read", "zero_range", "zero_noise",
+    "stage_prepare", "selftest", "profile", "stage_lost", "pulse", "current_trip",
+    "verify_failed", "lease", "external_stop",
+)
+STAGE_REASONS = (
+    "ok", "busy", "clock", "window", "irq_masked", "adc_busy", "selftest", "profile",
+    "not_ready", "tripped", "pulse_started", "pin_high", "timer_active", "watchdog",
+    "few_samples", "no_new_sample", "stale_sample", "off_current", "too_early",
+)
+_ABSENT = 0xFFFFFFFF
+
+
+def _optional(value: int):
+    return None if value == _ABSENT else value
+
+
+def _celsius(value: int):
+    return None if value == INVALID else value / 1000
+
+
+def _commission_event(words: tuple, signed: tuple, magic: int) -> dict:
+    if words[0] != magic or words[2] != 1 or words[1] & 1:
+        raise ValueError("Commissioning diagnostic identity or sequence is invalid")
+    if (words[3] >= len(COMMISSION_PHASES) or words[4] >= len(COMMISSION_REASONS) or
+            words[29] >= len(STAGE_REASONS) or words[7] > 6 or words[9] > 9 or
+            words[8] & ~0x3F or words[30] & ~0x1F):
+        raise ValueError("Commissioning diagnostic codes are invalid")
+    if any(words[index] > 4095 for index in (23, 24, 25, 26, 33)):
+        raise ValueError("Commissioning diagnostic ADC values are invalid")
+    result = {"valid": True, "schema": words[2], "sequence": words[1],
+              "recorded": words[3] != 0, "phase": COMMISSION_PHASES[words[3]]}
+    if words[3] == 0:
+        return result
+    result.update({
+        "reason": COMMISSION_REASONS[words[4]], "reason_code": words[4],
+        "at_ms": words[5], "kind": _optional(words[6]),
+        "state": words[7], "flags": words[8], "fault_code": words[9],
+        "bench_locked": bool(words[10]), "config_valid": bool(words[11]),
+        "mode": _optional(words[12]), "armed_mask": words[13], "duty_mask": words[14],
+        "ambient_age_ms": _optional(words[15]), "plate_age_ms": _optional(words[16]),
+        "zero_age_ms": _optional(words[17]),
+        "ambient_valid": bool(words[18]), "plate_valid": bool(words[19]),
+        "plate_c": _celsius(signed[20]), "target_c": _celsius(signed[21]),
+        "guard_floor_c": _celsius(signed[22]),
+        "baseline_adc": words[23], "low_adc": words[24], "high_adc": words[25],
+        "trip_adc": words[26], "trip_timer_us": words[27],
+        "adc_watchdog": bool(words[28] & 1), "adc_end_of_conversion": bool(words[28] & 2),
+        "stage_reason": STAGE_REASONS[words[29]],
+        "stage_prepared": bool(words[30] & 1), "stage_tripped": bool(words[30] & 2),
+        "stage_pin_low": bool(words[30] & 4), "stage_timer_running": bool(words[30] & 8),
+        "stage_selftest_passed": bool(words[30] & 16),
+        "sample_age_ms": _optional(words[31]), "pulse_age_ms": _optional(words[32]),
+        "last_adc": words[33], "sample_count": words[34], "pulses": words[35],
+    })
+    return result
+
+
+def consistent_commission_event(first: bytes, second: bytes) -> dict:
+    if (len(first) != COMMISSION_EVENT_SIZE or len(second) != COMMISSION_EVENT_SIZE or
+            first[4:8] != second[4:8]):
+        raise ValueError("Commissioning event snapshot changed or is incomplete")
+    words = struct.unpack("<36I", first)
+    return _commission_event(words, struct.unpack("<36i", first), 0x54454346)
+
+
+def consistent_commission_fault(first: bytes, second: bytes) -> dict:
+    if (len(first) != COMMISSION_FAULT_SIZE or len(second) != COMMISSION_FAULT_SIZE or
+            first[4:8] != second[4:8]):
+        raise ValueError("Commissioning fault snapshot changed or is incomplete")
+    words = struct.unpack("<55I", first)
+    signed = struct.unpack("<55i", first)
+    result = _commission_event(words, signed, 0x54454347)
+    if not result["recorded"]:
+        return result
+    if result["fault_code"] == 0 or words[36] > 6 or words[37] & ~0x3F or words[38] >= len(COMMISSION_ORIGINS):
+        raise ValueError("Commissioning fault record is invalid")
+    if any(words[index] not in (_ABSENT,) and words[index] > 4095 for index in (48, 52, 53)):
+        raise ValueError("Commissioning fault ADC values are invalid")
+    result.update({
+        "state_after": words[36], "flags_after": words[37],
+        "command_source": COMMISSION_ORIGINS[words[38]], "command_seq": words[39],
+        "command_opcode": words[40], "command_arg": signed[41],
+        "command_entry_state": words[42], "command_entry_flags": words[43],
+        "command_at_ms": words[44], "fault_at_ms": words[45],
+        "zero_sample_index": _optional(words[46]),
+        "zero_read_ok": None if words[47] == _ABSENT else bool(words[47]),
+        "zero_adc_code": _optional(words[48]), "zero_vref_adc": _optional(words[49]),
+        "zero_supply_mv": _optional(words[50]), "zero_valid_count": words[51],
+        "zero_adc_min": _optional(words[52]), "zero_adc_max": _optional(words[53]),
+        "zero_variance_numerator": _optional(words[54]),
+    })
+    return result
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", help="Select a specific CMSIS-DAP probe by serial number")
